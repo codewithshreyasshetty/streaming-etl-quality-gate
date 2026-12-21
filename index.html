@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streaming ETL Quality Gate — exactly-once demo</title>
+<meta name="description" content="Real-time streaming ETL with data-quality checks, dead-letter queue and an idempotent exactly-once sink. Pure Python stdlib + this standalone demo.">
+<style>
+  :root{
+    --bg:#0b1020; --panel:#141b33; --panel2:#1a2342; --text:#e8ecf8; --muted:#9aa7c7;
+    --accent:#38bdf8; --good:#34d399; --bad:#fb7185; --warn:#fbbf24; --dup:#a78bfa;
+    --border:#26315c; --radius:14px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    background:radial-gradient(1000px 500px at 80% -10%,#1e3a5f 0,var(--bg) 55%);color:var(--text)}
+  header,main{max-width:1120px;margin:0 auto;padding:20px}
+  h1{font-size:clamp(1.5rem,4vw,2.4rem);margin:.2em 0}
+  h1 .grad{background:linear-gradient(90deg,var(--accent),var(--good));
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{color:var(--muted);max-width:72ch;line-height:1.55}
+  .controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:16px 0}
+  button{background:var(--panel2);color:var(--text);border:1px solid var(--border);
+    border-radius:999px;padding:10px 18px;font-size:.95rem;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:linear-gradient(90deg,#0369a1,#047857);border:none;font-weight:600}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  label{color:var(--muted);font-size:.9rem;display:flex;gap:6px;align-items:center}
+  #status{color:var(--warn);min-height:1.4em;font-weight:600}
+  .flow{position:relative;display:grid;grid-template-columns:1fr auto 1fr auto 1fr;
+    gap:8px;align-items:stretch;margin:10px 0 18px}
+  .node{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+    padding:16px;text-align:center;position:relative;z-index:1}
+  .node h2{font-size:1rem;margin:.1em 0 .3em}
+  .node p{color:var(--muted);font-size:.85rem;margin:0;line-height:1.45}
+  .node .big{font-size:1.7rem;font-weight:700}
+  .arrow{align-self:center;color:var(--accent);font-size:1.4rem}
+  .gate{border-color:var(--accent);box-shadow:0 0 24px rgba(56,189,248,.25)}
+  .sink{border-color:var(--good)} .dlqnode{border-color:var(--bad)}
+  .branch{display:grid;grid-template-rows:1fr 1fr;gap:8px}
+  .dot{position:absolute;width:12px;height:12px;border-radius:50%;z-index:2;
+    pointer-events:none;transition:transform .55s ease-in-out,opacity .55s}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px}
+  .card h2{font-size:1rem;margin-top:0}
+  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+  .metric{background:var(--panel2);border-radius:10px;padding:12px;text-align:center}
+  .metric .v{font-size:1.45rem;font-weight:700}
+  .metric .k{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.05em}
+  .gauge{height:14px;background:#0f1730;border-radius:999px;overflow:hidden;margin:8px 0}
+  .gauge>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--good));
+    transition:width .4s ease}
+  ul.dlq{list-style:none;margin:0;padding:0;font-size:.86rem}
+  ul.dlq li{padding:7px 0;border-bottom:1px solid var(--border);display:flex;
+    justify-content:space-between;gap:10px}
+  .reason{color:var(--bad);font-family:ui-monospace,monospace}
+  .bars{display:flex;align-items:flex-end;gap:4px;height:110px;margin-top:10px}
+  .bar{flex:1;background:linear-gradient(180deg,var(--accent),#0369a1);
+    border-radius:4px 4px 0 0;min-height:3px;transition:height .4s ease}
+  .ticker{font-family:ui-monospace,monospace;font-size:.82rem;color:var(--muted);
+    min-height:5.2em;line-height:1.5;white-space:pre-line}
+  footer{color:var(--muted);font-size:.88rem;padding:10px 20px 34px;max-width:1120px;margin:0 auto}
+  code{color:var(--accent)}
+  @media (max-width:720px){
+    .flow{grid-template-columns:1fr}
+    .arrow{transform:rotate(90deg);justify-self:center}
+  }
+  @media (prefers-reduced-motion:reduce){
+    .dot{display:none}
+    .gauge>div,.bar{transition:none}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Streaming ETL <span class="grad">Quality Gate</span></h1>
+  <p class="sub">Order events stream through schema + data-quality checks (nulls, ranges,
+  referential integrity, late / out-of-order, future-dated). Good events land in an
+  <strong>idempotent sink</strong>; bad ones go to the <strong>dead-letter queue</strong> with reasons.
+  Hit <strong>Replay stream</strong> after a run: every event is redelivered, yet sink records and
+  revenue do not move — that is exactly-once processing. This page mirrors the Python pipeline in JS.</p>
+  <div class="controls">
+    <button id="runBtn" class="primary">▶ Run stream</button>
+    <button id="pauseBtn" disabled>Pause</button>
+    <button id="replayBtn" disabled>↻ Replay stream (prove idempotency)</button>
+    <button id="resetBtn">Reset</button>
+    <label>Speed
+      <select id="speed"><option value="120">slow</option>
+      <option value="45" selected>normal</option><option value="8">fast</option></select>
+    </label>
+    <label><input type="checkbox" id="motionToggle"> Reduce motion</label>
+  </div>
+  <p id="status" aria-live="polite">Ready — 240 seeded events (seed 42), ~10% faulty on purpose.</p>
+</header>
+
+<main>
+  <section class="flow" id="flow" aria-label="Pipeline flow">
+    <div class="node" id="srcNode"><h2>📡 Event source</h2>
+      <div class="big" id="srcCount">0</div><p>offset <span id="srcOffset">–</span></p></div>
+    <div class="arrow" aria-hidden="true">➜</div>
+    <div class="node gate" id="gateNode"><h2>🛡️ Quality gate</h2>
+      <div class="big" id="passRate">–</div><p>quality pass rate</p></div>
+    <div class="arrow" aria-hidden="true">➜</div>
+    <div class="branch">
+      <div class="node sink" id="sinkNode"><h2>✅ Idempotent sink</h2>
+        <div class="big" id="sinkCount">0</div>
+        <p>records · revenue <span id="revenue">0</span></p></div>
+      <div class="node dlqnode" id="dlqNode"><h2>☠️ Dead-letter queue</h2>
+        <div class="big" id="dlqCount">0</div><p>rejected with reasons</p></div>
+    </div>
+  </section>
+
+  <section class="metrics" aria-label="Quality metrics">
+    <div class="metric"><div class="v" id="mSeen">0</div><div class="k">events seen</div></div>
+    <div class="metric"><div class="v" id="mAccepted" style="color:var(--good)">0</div><div class="k">accepted</div></div>
+    <div class="metric"><div class="v" id="mDup" style="color:var(--dup)">0</div><div class="k">duplicates dropped</div></div>
+    <div class="metric"><div class="v" id="mLate" style="color:var(--warn)">0</div><div class="k">late events</div></div>
+    <div class="metric"><div class="v" id="mOoo">0</div><div class="k">out-of-order accepted</div></div>
+    <div class="metric"><div class="v" id="mDlq" style="color:var(--bad)">0</div><div class="k">in DLQ</div></div>
+  </section>
+
+  <div class="grid" style="margin-top:14px">
+    <section class="card"><h2>Quality pass rate</h2>
+      <div class="gauge"><div id="gaugeFill"></div></div>
+      <p class="sub" id="reasonSummary">DLQ reasons will appear here.</p>
+      <h2 style="margin-top:18px">Event-time windows (60s tumbling, revenue)</h2>
+      <div class="bars" id="bars" aria-hidden="true"></div>
+    </section>
+    <section class="card"><h2>Dead-letter queue (latest)</h2>
+      <ul class="dlq" id="dlqList"><li><span class="sub">Empty — run the stream.</span></li></ul>
+    </section>
+    <section class="card"><h2>Live ticker</h2>
+      <div class="ticker" id="ticker">waiting…</div>
+    </section>
+  </div>
+</main>
+<footer>
+  Python version: <code>python -m streaming_etl demo</code> ·
+  <code>python -m streaming_etl replay</code> ·
+  <code>python -m unittest discover -s tests</code> — stdlib only, no network, no secrets.
+</footer>
+
+<script>
+"use strict";
+/* Seeded PRNG (mulberry32) so the demo stream is deterministic. */
+function mulberry32(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;
+  let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;
+  return((t^t>>>14)>>>0)/4294967296;};}
+
+const BASE=1767225600, N=240, ALLOWED_LATENESS=120;
+function generateEvents(){
+  const rng=mulberry32(42), events=[], clean=[];
+  let clock=BASE;
+  for(let i=0;i<N;i++){
+    clock+=1+Math.floor(rng()*5);
+    const qty=1+Math.floor(rng()*5);
+    let ev={event_id:"evt-"+String(i).padStart(6,"0"),event_type:"order_placed",
+      customer_id:"cust-"+String(1+Math.floor(rng()*50)).padStart(3,"0"),
+      product_id:"prod-"+String(1+Math.floor(rng()*20)).padStart(3,"0"),
+      quantity:qty,amount_cents:qty*(199+Math.floor(rng()*49800)),
+      currency:["INR","USD","EUR"][Math.floor(rng()*3)],
+      event_time:clock,ingest_time:clock+Math.floor(rng()*4),offset:i};
+    if(i>=20&&clean.length){
+      const roll=rng();
+      if(roll<0.04){ev=Object.assign({},clean[Math.floor(rng()*clean.length)],{offset:i});}
+      else if(roll<0.06){ev.customer_id=null;}
+      else if(roll<0.08){ev.quantity=0;}
+      else if(roll<0.10){ev.customer_id="cust-999";}
+      else if(roll<0.12){ev.event_time=clock-3600;ev.ingest_time=clock;}
+      else if(roll<0.15){ev.event_time=clock-45;ev.ingest_time=clock;}
+      else if(roll<0.16){ev.currency="XXX";}
+      else if(roll<0.165){ev.event_time=clock+86400;ev.ingest_time=clock;}
+      else clean.push(Object.assign({},ev));
+    } else clean.push(Object.assign({},ev));
+    events.push(ev);
+  }
+  return events;
+}
+
+/* Pipeline state — mirrors streaming_etl/pipeline.py */
+let state;
+function freshState(){return{sink:new Map(),dlq:[],dlqKeys:new Set(),windows:new Map(),
+  watermark:null,seen:0,accepted:0,dup:0,late:0,ooo:0,dlqSuppressed:0,reasons:{}};}
+function fingerprint(ev){const c=Object.assign({},ev);delete c.offset;return JSON.stringify(c);}
+function toDlq(ev,reason){
+  const key=ev.offset+":"+ev.event_id;
+  if(state.dlqKeys.has(key)){state.dlqSuppressed++;return"dlq_replay_suppressed";}
+  state.dlqKeys.add(key);
+  state.dlq.push({offset:ev.offset,event_id:ev.event_id,reason:reason});
+  state.reasons[reason]=(state.reasons[reason]||0)+1;
+  return"dlq";
+}
+function processEvent(ev){
+  state.seen++;
+  if(state.sink.has(ev.event_id)){
+    if(state.sink.get(ev.event_id)===fingerprint(ev)){state.dup++;return"duplicate";}
+    return toDlq(ev,"duplicate_conflict");
+  }
+  if(state.dlqKeys.has(ev.offset+":"+ev.event_id)){state.dlqSuppressed++;return"dlq_replay_suppressed";}
+  if(ev.customer_id===null)return toDlq(ev,"null_field:customer_id");
+  if(!["INR","USD","EUR"].includes(ev.currency))return toDlq(ev,"invalid_currency");
+  if(ev.quantity<1||ev.quantity>1000)return toDlq(ev,"quantity_out_of_range");
+  if(ev.amount_cents<1||ev.amount_cents>10000000)return toDlq(ev,"amount_out_of_range");
+  const custNum=parseInt(ev.customer_id.slice(5),10);
+  if(!(custNum>=1&&custNum<=50))return toDlq(ev,"unknown_customer");
+  if(ev.event_time>ev.ingest_time+300)return toDlq(ev,"future_event");
+  if(state.watermark!==null&&ev.event_time<state.watermark-ALLOWED_LATENESS){
+    state.late++;return toDlq(ev,"late_event");}
+  if(state.watermark!==null&&ev.event_time<state.watermark)state.ooo++;
+  state.sink.set(ev.event_id,fingerprint(ev));
+  const w=Math.floor(ev.event_time/60)*60;
+  state.windows.set(w,(state.windows.get(w)||0)+ev.amount_cents);
+  if(state.watermark===null||ev.event_time>state.watermark)state.watermark=ev.event_time;
+  state.accepted++;
+  return"accepted";
+}
+
+/* UI */
+const $=id=>document.getElementById(id);
+const events=generateEvents();
+let cursor=0,timer=null,replaying=false,beforeReplay=null;
+const reduced=window.matchMedia("(prefers-reduced-motion: reduce)");
+$("motionToggle").checked=reduced.matches;
+const reduceMotion=()=>$("motionToggle").checked;
+
+function money(cents){return (cents/100).toLocaleString("en-IN",{maximumFractionDigits:0});}
+function revenue(){let s=0;for(const v of state.windows.values())s+=v;return s;}
+function render(lastEv,outcome){
+  $("srcCount").textContent=state.seen;
+  $("srcOffset").textContent=lastEv?lastEv.offset:"–";
+  const pass=state.seen?100*(state.seen-state.dlq.length-state.dlqSuppressed)/state.seen:100;
+  $("passRate").textContent=state.seen?pass.toFixed(1)+"%":"–";
+  $("gaugeFill").style.width=pass+"%";
+  $("sinkCount").textContent=state.sink.size;
+  $("revenue").textContent=money(revenue());
+  $("dlqCount").textContent=state.dlq.length;
+  $("mSeen").textContent=state.seen; $("mAccepted").textContent=state.accepted;
+  $("mDup").textContent=state.dup; $("mLate").textContent=state.late;
+  $("mOoo").textContent=state.ooo; $("mDlq").textContent=state.dlq.length;
+  const reasons=Object.entries(state.reasons).sort((a,b)=>b[1]-a[1]);
+  $("reasonSummary").textContent=reasons.length
+    ?"DLQ by reason: "+reasons.map(([r,c])=>r+" ×"+c).join(" · "):"DLQ reasons will appear here.";
+  $("dlqList").innerHTML=state.dlq.slice(-8).reverse().map(e=>
+    "<li><span>#"+e.offset+" "+e.event_id+"</span><span class='reason'>"+e.reason+"</span></li>"
+  ).join("")||"<li><span class='sub'>Empty.</span></li>";
+  const wins=[...state.windows.entries()].sort((a,b)=>a[0]-b[0]).slice(-18);
+  const max=Math.max(1,...wins.map(w=>w[1]));
+  $("bars").innerHTML=wins.map(w=>"<div class='bar' style='height:"+
+    Math.max(3,100*w[1]/max)+"%'></div>").join("");
+  if(lastEv){
+    const icon={accepted:"✅",duplicate:"♻️ duplicate dropped",dlq:"☠️ DLQ",
+      dlq_replay_suppressed:"♻️ DLQ replay suppressed"}[outcome];
+    const lines=$("ticker").textContent.split("\n").filter(l=>l&&l!=="waiting…");
+    lines.unshift("#"+lastEv.offset+" "+lastEv.event_id+" "+icon);
+    $("ticker").textContent=lines.slice(0,5).join("\n");
+  }
+}
+function spawnDot(outcome){
+  if(reduceMotion())return;
+  const flow=$("flow"),dot=document.createElement("div");
+  dot.className="dot";
+  dot.style.background={accepted:"var(--good)",duplicate:"var(--dup)",
+    dlq:"var(--bad)",dlq_replay_suppressed:"var(--dup)"}[outcome];
+  const fr=flow.getBoundingClientRect();
+  const center=id=>{const r=$(id).getBoundingClientRect();
+    return{x:r.left-fr.left+r.width/2,y:r.top-fr.top+r.height/2};};
+  const a=center("srcNode"),b=center("gateNode");
+  const c=center(outcome==="dlq"||outcome==="dlq_replay_suppressed"?"dlqNode":"sinkNode");
+  dot.style.left=(a.x-6)+"px";dot.style.top=(a.y-6)+"px";
+  flow.appendChild(dot);
+  requestAnimationFrame(()=>{dot.style.transform=
+    "translate("+(b.x-a.x)+"px,"+(b.y-a.y)+"px)";});
+  setTimeout(()=>{dot.style.transform=
+    "translate("+(c.x-a.x)+"px,"+(c.y-a.y)+"px)";dot.style.opacity="0.25";},280);
+  setTimeout(()=>dot.remove(),900);
+}
+function step(){
+  if(cursor>=events.length){finish();return;}
+  const ev=events[cursor++];
+  const outcome=processEvent(ev);
+  spawnDot(outcome);
+  render(ev,outcome);
+}
+function finish(){
+  clearInterval(timer);timer=null;
+  $("pauseBtn").disabled=true;$("runBtn").disabled=false;
+  if(replaying&&beforeReplay){
+    const same=beforeReplay.sink===state.sink.size&&beforeReplay.revenue===revenue()
+      &&beforeReplay.dlq===state.dlq.length;
+    $("status").textContent=same
+      ?"♻️ Replay complete: sink "+state.sink.size+" records and revenue "+money(revenue())
+       +" unchanged, duplicates dropped now "+state.dup+" — exactly-once proven."
+      :"Replay changed state — that would be a bug!";
+    replaying=false;
+  }else{
+    $("status").textContent="Done: "+state.accepted+" accepted, "+state.dup
+      +" duplicates dropped, "+state.dlq.length+" in DLQ. Now replay the stream.";
+    $("replayBtn").disabled=false;
+  }
+  $("runBtn").textContent="▶ Run stream again";
+}
+function start(){
+  if(timer)return;
+  if(reduceMotion()){while(cursor<events.length)step();return;}
+  $("pauseBtn").disabled=false;$("runBtn").disabled=true;
+  timer=setInterval(step,Number($("speed").value));
+}
+$("runBtn").onclick=()=>{
+  if(cursor>0&&cursor<events.length){start();return;}  // resume after pause
+  state=freshState();cursor=0;replaying=false;
+  $("ticker").textContent="waiting…";render(null,null);start();};
+$("pauseBtn").onclick=()=>{clearInterval(timer);timer=null;
+  $("pauseBtn").disabled=true;$("runBtn").disabled=false;
+  $("runBtn").textContent="▶ Resume";};
+$("replayBtn").onclick=()=>{
+  beforeReplay={sink:state.sink.size,revenue:revenue(),dlq:state.dlq.length};
+  cursor=0;replaying=true;
+  $("status").textContent="Replaying all "+events.length+" events into the same pipeline…";
+  start();};
+$("resetBtn").onclick=()=>{clearInterval(timer);timer=null;state=freshState();cursor=0;
+  replaying=false;$("replayBtn").disabled=true;$("pauseBtn").disabled=true;
+  $("runBtn").disabled=false;$("runBtn").textContent="▶ Run stream";
+  $("ticker").textContent="waiting…";
+  $("status").textContent="Ready — 240 seeded events (seed 42), ~10% faulty on purpose.";
+  render(null,null);};
+$("speed").onchange=()=>{if(timer){clearInterval(timer);timer=null;start();}};
+state=freshState();render(null,null);
+</script>
+</body>
+</html>
